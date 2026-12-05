@@ -40,3 +40,4 @@ bootstrap/adopt.tf
 .vscode/
 .idea/
 .DS_Store
+modules/*/.terraform.lock.hcl
