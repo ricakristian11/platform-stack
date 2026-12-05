@@ -1,0 +1,45 @@
+name: oidc-debug
+
+# Prints the identity GitHub presents to AWS for this repository. Run it once
+# during setup, and again whenever a job fails with
+# "Not authorized to perform sts:AssumeRoleWithWebIdentity".
+# It touches nothing in AWS and never prints the token itself.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  claims:
+    name: show token claims
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - name: Decode this job's OIDC token
+        run: |
+          token="$(curl -fsS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+                     "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r .value)"
+          echo "::add-mask::${token}"
+
+          # A JWT is header.payload.signature; the payload is base64url without padding.
+          payload="$(printf '%s' "$token" | cut -d. -f2 | tr '_-' '/+')"
+          while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="${payload}="; done
+          claims="$(printf '%s' "$payload" | base64 -d)"
+
+          sub="$(printf '%s' "$claims" | jq -r .sub)"
+          prefix="${sub%%:ref:*}"
+
+          printf '%s' "$claims" | jq '{sub, aud, repository, repository_id, repository_owner_id, ref, environment}'
+          {
+            echo "### Put this in bootstrap/terraform.tfvars"
+            echo
+            echo '```hcl'
+            echo "github_sub_prefix = \"${prefix}\""
+            echo '```'
+            echo
+            echo "Full subject of this run: \`${sub}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "github_sub_prefix = \"${prefix}\""

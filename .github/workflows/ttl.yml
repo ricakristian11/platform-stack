@@ -1,0 +1,56 @@
+name: ttl-dev
+
+# The brake. dev is destroyed every night whether or not anyone remembered,
+# so a forgotten environment costs hours, not weeks
+# (docs/postmortems/2026-10-20-idle-stack-and-alert-fatigue.md).
+# To keep dev up for a few days: gh variable set DEV_TTL --body off
+
+on:
+  schedule:
+    - cron: "17 5 * * *" # 05:17 UTC, just after midnight US Eastern; off the hour to avoid queueing
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: deploy-dev # same group as deploy.yml, so this never races a dev apply
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.15.9"
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  destroy-dev:
+    name: destroy dev
+    if: vars.AWS_ENABLED == 'true' && vars.DEV_TTL != 'off' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: dev # the apply role only trusts environment jobs
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/terraform-init
+        with:
+          role-arn: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          environment: dev
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+
+      - name: Destroy dev if anything is up
+        working-directory: envs/dev
+        run: |
+          # An error listing state must never be mistaken for "nothing to destroy".
+          resources="$(terraform state list)" || { echo "::error::could not read state"; exit 1; }
+          if [ -z "$resources" ]; then
+            echo "dev is already empty." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          terraform destroy -auto-approve -input=false -no-color -lock-timeout=5m
+          echo "dev destroyed ($(printf '%s\n' "$resources" | wc -l) resources)." >> "$GITHUB_STEP_SUMMARY"

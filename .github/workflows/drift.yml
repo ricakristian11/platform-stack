@@ -1,51 +1,116 @@
 name: drift
 
+# Weekday check: would an apply change anything? If yes, the environment and
+# main disagree: someone changed infrastructure by hand, or merged code that
+# was never deployed.
+#
+# One rolling issue per environment: opened on the first difference, updated
+# while it lasts, closed automatically when the plan is clean again.
+# (A plain `plan`, not `plan -refresh-only`: refresh-only also reports
+# attributes AWS fills in by itself, which is noise.)
+
 on:
   schedule:
-    - cron: "0 13 * * 1-5"     # 9am ET, weekdays
+    - cron: "23 13 * * 1-5" # 13:23 UTC on weekdays
   workflow_dispatch:
 
-permissions:
-  id-token: write
-  contents: read
-  issues: write
+permissions: {}
+
+concurrency:
+  group: drift
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: "1.15.9"
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: "true"
 
 jobs:
   drift:
-    runs-on: ubuntu-latest
+    name: drift (${{ matrix.environment }})
+    if: vars.AWS_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, prod]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TF_ENVIRONMENT: ${{ matrix.environment }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: aws-actions/configure-aws-credentials@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: us-east-1
-      - uses: hashicorp/setup-terraform@v4
-        with:
-          terraform_version: "1.15.8"
-          terraform_wrapper: false      # we want the REAL exit code
-      - run: terraform init
+          persist-credentials: false
 
-      - name: Detect drift
-        id: drift
+      - uses: ./.github/actions/terraform-init
+        with:
+          role-arn: ${{ secrets.AWS_PLAN_ROLE_ARN }} # read-only
+          environment: ${{ matrix.environment }}
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+
+      - name: Plan
+        id: plan
+        working-directory: envs/${{ matrix.environment }}
         run: |
-          set +e                                        # exit 2 is not a failure
-          terraform plan -refresh-only -detailed-exitcode -no-color -input=false > plan.txt
-          echo "code=$?" >> "$GITHUB_OUTPUT"
+          # An error listing state must never be mistaken for "nothing deployed".
+          resources="$(terraform state list)" || { echo "::error::could not read state"; exit 1; }
+          if [ -z "$resources" ]; then
+            echo "Nothing is deployed in ${TF_ENVIRONMENT}; nothing to compare."
+            echo "result=clean" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-      - name: Open an issue on drift
-        if: steps.drift.outputs.code == '2'
-        uses: actions/github-script@v8
-        with:
-          script: |
-            const fs = require('fs');
-            const plan = fs.readFileSync('plan.txt', 'utf8').slice(0, 60000);
-            await github.rest.issues.create({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              title: `Drift detected ${new Date().toISOString().slice(0,10)}`,
-              body: '```\n' + plan + '\n```',
-            });
+          set +e
+          terraform plan -input=false -no-color -lock-timeout=3m -detailed-exitcode -out=tfplan > plan.log 2>&1
+          code=$?
+          set -e
+          # 0 = in sync, 1 = error, 2 = an apply would change something
+          case "$code" in
+            0) echo "result=clean" >> "$GITHUB_OUTPUT" ;;
+            2) echo "result=drift" >> "$GITHUB_OUTPUT"
+               terraform show -no-color tfplan > plan.txt
+               sed -i "s/${AWS_ACCOUNT_ID}/<account-id>/g" plan.txt ;; # issues are public
+            *) cat plan.log; exit 1 ;;
+          esac
 
-      - name: Fail on real errors only
-        if: steps.drift.outputs.code == '1'
-        run: exit 1
+      - name: Open, update or close the rolling issue
+        working-directory: envs/${{ matrix.environment }}
+        env:
+          RESULT: ${{ steps.plan.outputs.result }}
+        run: |
+          gh label create drift --color B60205 --description "An environment differs from main" --force
+          gh label create "env:${TF_ENVIRONMENT}" --color 5319E7 --description "Environment: ${TF_ENVIRONMENT}" --force
+
+          existing="$(gh issue list --state open --label drift --label "env:${TF_ENVIRONMENT}" --json number --jq '.[0].number // empty')"
+
+          if [ "$RESULT" = "drift" ]; then
+            {
+              echo "\`${TF_ENVIRONMENT}\` differs from \`main\`: an apply would change it."
+              echo
+              echo "Either something was changed outside Terraform, or merged code has not been deployed."
+              echo "Fix: run the **deploy** workflow for \`${TF_ENVIRONMENT}\`, or revert the change. This issue closes itself when the plan is clean."
+              echo
+              echo "Last checked by [this run](${RUN_URL})."
+              echo
+              echo '```text'
+              head -c 60000 plan.txt
+              echo
+              echo '```'
+            } > body.md
+
+            if [ -n "$existing" ]; then
+              gh issue edit "$existing" --body-file body.md > /dev/null
+            else
+              gh issue create --title "Drift: ${TF_ENVIRONMENT} differs from main" \
+                --label drift --label "env:${TF_ENVIRONMENT}" --body-file body.md
+            fi
+          elif [ -n "$existing" ]; then
+            gh issue close "$existing" --comment "The plan is clean again as of [this run](${RUN_URL}). Closing automatically."
+          fi

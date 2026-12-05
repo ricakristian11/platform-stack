@@ -1,0 +1,5 @@
+# Every change is reviewed by the owner. The paths that define who CI is and
+# what it may do are listed explicitly so they stand out in a diff of this file.
+*                    @ricakristian11
+/bootstrap/          @ricakristian11
+/.github/            @ricakristian11

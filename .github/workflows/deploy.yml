@@ -1,0 +1,151 @@
+name: deploy
+
+# The only way infrastructure changes. Started by hand, from main.
+#
+#   plan   read-only role; shows exactly what will happen
+#   apply  runs in a GitHub environment. `production` waits for a reviewer,
+#          who can read the plan above before approving. The apply job then
+#          re-plans and refuses to continue if the result is not the plan
+#          that was reviewed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment
+        type: choice
+        options: [dev, prod]
+        default: dev
+        required: true
+      action:
+        description: Action
+        type: choice
+        options: [apply, destroy]
+        default: apply
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false # cancelling an apply half-way is how state gets stuck
+
+env:
+  TF_VERSION: "1.15.9"
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: "true"
+  TF_ENVIRONMENT: ${{ inputs.environment }}
+  PLAN_ARGS: ${{ inputs.action == 'destroy' && '-destroy' || '' }}
+
+jobs:
+  plan:
+    name: plan (${{ inputs.environment }})
+    if: vars.AWS_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+      fingerprint: ${{ steps.plan.outputs.fingerprint }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/terraform-init
+        with:
+          role-arn: ${{ secrets.AWS_PLAN_ROLE_ARN }} # read-only
+          environment: ${{ inputs.environment }}
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+
+      - name: Plan
+        id: plan
+        working-directory: envs/${{ inputs.environment }}
+        run: |
+          set +e
+          # shellcheck disable=SC2086  # PLAN_ARGS is either empty or "-destroy"
+          terraform plan -input=false -no-color -lock-timeout=3m -detailed-exitcode $PLAN_ARGS -out=tfplan
+          code=$?
+          set -e
+          # 0 = nothing to do, 1 = error, 2 = changes
+          if [ "$code" -eq 1 ]; then exit 1; fi
+
+          terraform show -no-color tfplan > plan.txt
+          echo "fingerprint=$(sha256sum < plan.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 2 ]; then echo "changes=true" >> "$GITHUB_OUTPUT"; else echo "changes=false" >> "$GITHUB_OUTPUT"; fi
+
+          sed -i "s/${AWS_ACCOUNT_ID}/<account-id>/g" plan.txt
+          {
+            echo "### Plan for \`${TF_ENVIRONMENT}\`"
+            echo
+            echo '```text'
+            head -c 60000 plan.txt
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: ${{ inputs.action }} (${{ inputs.environment }})
+    needs: plan
+    if: needs.plan.outputs.changes == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The apply role only trusts jobs that run in one of these environments.
+    # `production` is restricted to main and waits for a reviewer.
+    environment: ${{ inputs.environment == 'prod' && 'production' || 'dev' }}
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/terraform-init
+        with:
+          role-arn: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          environment: ${{ inputs.environment }}
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
+
+      - name: Re-plan and check it is the plan that was reviewed
+        working-directory: envs/${{ inputs.environment }}
+        env:
+          REVIEWED: ${{ needs.plan.outputs.fingerprint }}
+        run: |
+          # shellcheck disable=SC2086
+          terraform plan -input=false -no-color -lock-timeout=3m $PLAN_ARGS -out=tfplan > /dev/null
+          actual="$(terraform show -no-color tfplan | sha256sum | cut -d' ' -f1)"
+          if [ "$actual" != "$REVIEWED" ]; then
+            echo "::error::The plan changed between review and apply (code or infrastructure moved). Nothing was applied. Run the workflow again."
+            exit 1
+          fi
+
+      - name: Apply the reviewed plan
+        working-directory: envs/${{ inputs.environment }}
+        run: terraform apply -input=false -no-color -lock-timeout=3m tfplan
+
+      - name: Keep the state if Terraform could not save it
+        if: failure()
+        working-directory: envs/${{ inputs.environment }}
+        run: |
+          # Workflow artifacts on a public repository are public, so the file
+          # goes to the private state bucket instead.
+          if [ -f errored.tfstate ]; then
+            key="platform-stack/${TF_ENVIRONMENT}/errored-${GITHUB_RUN_ID}.tfstate"
+            aws s3 cp errored.tfstate "s3://${TF_STATE_BUCKET}/${key}" --only-show-errors
+            echo "::error::Terraform could not write state. A copy is in the state bucket at ${key}. Follow docs/runbooks/terraform-errored-tfstate.md before doing anything else."
+          fi
+
+      - name: Report
+        if: inputs.action == 'apply'
+        working-directory: envs/${{ inputs.environment }}
+        run: |
+          {
+            echo "### Deployed \`${TF_ENVIRONMENT}\`"
+            echo
+            echo "URL: $(terraform output -raw url)"
+          } >> "$GITHUB_STEP_SUMMARY"

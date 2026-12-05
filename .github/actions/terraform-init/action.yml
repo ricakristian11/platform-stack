@@ -1,0 +1,56 @@
+name: terraform-init
+description: >
+  Assume an AWS role through GitHub OIDC, install Terraform and initialise one
+  environment against the state bucket. The bucket name is derived from the
+  account, so no account ID is stored in the repository.
+
+inputs:
+  role-arn:
+    description: IAM role to assume (plan or apply).
+    required: true
+  environment:
+    description: Directory under envs/ to initialise (dev or prod).
+    required: true
+  aws-region:
+    description: AWS region of the state bucket and the infrastructure.
+    required: true
+  terraform-version:
+    description: Exact Terraform version to install.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Assume the AWS role (OIDC, no stored keys)
+      id: aws
+      uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      with:
+        role-to-assume: ${{ inputs.role-arn }}
+        aws-region: ${{ inputs.aws-region }}
+        role-session-name: gha-${{ github.run_id }}-${{ github.run_attempt }}
+        role-duration-seconds: 3600
+        mask-aws-account-id: true
+
+    - name: Install Terraform
+      uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: ${{ inputs.terraform-version }}
+        terraform_wrapper: false # keep real exit codes and clean output
+
+    - name: Initialise
+      shell: bash
+      working-directory: envs/${{ inputs.environment }}
+      env:
+        ACCOUNT_ID: ${{ steps.aws.outputs.aws-account-id }}
+        REGION: ${{ inputs.aws-region }}
+      run: |
+        bucket="tfstate-${ACCOUNT_ID}-${REGION}"
+        {
+          echo "AWS_ACCOUNT_ID=${ACCOUNT_ID}"
+          echo "TF_STATE_BUCKET=${bucket}"
+        } >> "$GITHUB_ENV"
+        # readonly: fail rather than silently pick provider versions that are
+        # not in the committed lock file.
+        terraform init -input=false -lockfile=readonly \
+          -backend-config="bucket=${bucket}" \
+          -backend-config="region=${REGION}"
