@@ -1,0 +1,102 @@
+name: image
+
+# Build, test, scan and publish the example service.
+# The tag is the version in app/VERSION. Tags are immutable in ECR, so a
+# version can be published exactly once: bump the file to release again.
+
+on:
+  push:
+    branches: [main]
+    paths: ["app/**"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  REPOSITORY: platform-stack/hbsvc
+
+jobs:
+  publish:
+    name: publish
+    # The push role only trusts main, so there is no point trying elsewhere.
+    if: vars.AWS_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the version
+        run: |
+          version="$(tr -d '[:space:]' < app/VERSION)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error file=app/VERSION::app/VERSION must be MAJOR.MINOR.PATCH, got '${version}'."
+            exit 1
+          fi
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+
+      # The build stage runs `go vet` and `go test`; a failing test fails the build.
+      - name: Build and test
+        run: |
+          docker build \
+            --build-arg "VERSION=${VERSION}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${VERSION}" \
+            --tag "hbsvc:${VERSION}" app
+
+      - name: Scan the image (fails on fixable HIGH or CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: hbsvc:${{ env.VERSION }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      # Credentials are requested only after the build, tests and scan pass.
+      - name: Assume the push role (OIDC, no stored keys)
+        id: aws
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_PUSH_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 900
+          mask-aws-account-id: true
+
+      - name: Publish, unless this version already exists
+        env:
+          ACCOUNT_ID: ${{ steps.aws.outputs.aws-account-id }}
+        run: |
+          registry="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+          if aws ecr describe-images --repository-name "$REPOSITORY" --image-ids "imageTag=${VERSION}" > /dev/null 2>&1; then
+            echo "::notice::${REPOSITORY}:${VERSION} is already published. Bump app/VERSION to release a new image."
+            echo "\`${REPOSITORY}:${VERSION}\` already exists; nothing pushed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          docker tag "hbsvc:${VERSION}" "${registry}/${REPOSITORY}:${VERSION}"
+          docker push "${registry}/${REPOSITORY}:${VERSION}"
+          docker logout "$registry"
+
+          digest="$(aws ecr describe-images --repository-name "$REPOSITORY" --image-ids "imageTag=${VERSION}" \
+                      --query 'imageDetails[0].imageDigest' --output text)"
+          {
+            echo "### Published \`${REPOSITORY}:${VERSION}\`"
+            echo
+            echo "Digest: \`${digest}\`"
+            echo
+            echo "To deploy it, set \`image_tag = \"${VERSION}\"\` in \`envs/<env>/environment.auto.tfvars\` and open a pull request."
+          } >> "$GITHUB_STEP_SUMMARY"

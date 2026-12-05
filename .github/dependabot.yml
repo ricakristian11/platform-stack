@@ -1,0 +1,38 @@
+# Dependabot opens pull requests for outdated or vulnerable dependencies.
+# Its pull requests run the credential-free checks only; they never receive
+# AWS credentials (see the `plan` job's condition in terraform.yml).
+version: 2
+
+updates:
+  # Actions are pinned to commit SHAs; Dependabot moves the SHA and the
+  # version comment together.
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/terraform-init
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: terraform
+    directories:
+      - /bootstrap
+      - /envs/dev
+      - /envs/prod
+    schedule:
+      interval: weekly
+    groups:
+      providers:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /app
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: gomod
+    directory: /app
+    schedule:
+      interval: weekly

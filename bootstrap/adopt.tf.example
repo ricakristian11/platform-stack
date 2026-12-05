@@ -1,0 +1,20 @@
+# Only if the state bucket and the GitHub OIDC provider ALREADY exist in your
+# account (for example from an earlier version of this repo).
+#
+#   sed "s/ACCOUNT_ID/$(aws sts get-caller-identity --query Account --output text)/" \
+#     adopt.tf.example > adopt.tf
+#   terraform plan      # expect "2 to import" and nothing to destroy
+#   terraform apply
+#   rm adopt.tf         # import blocks are one-time
+#
+# adopt.tf is gitignored: it contains your account ID.
+
+import {
+  to = aws_s3_bucket.state
+  id = "tfstate-ACCOUNT_ID-us-east-1"
+}
+
+import {
+  to = aws_iam_openid_connect_provider.github
+  id = "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
+}

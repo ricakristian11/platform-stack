@@ -1,111 +1,208 @@
 name: terraform
 
+# Every pull request: format, validate, test, lint and scan with no cloud
+# credentials at all, then a read-only plan of each environment.
+# Nothing here can change infrastructure. Changes go through deploy.yml.
+
 on:
   pull_request:
-    branches: [main]
   push:
     branches: [main]
 
-permissions:
-  id-token: write        # request the OIDC token — REQUIRED
-  contents: read
-  pull-requests: write   # post the plan comment
+permissions: {} # nothing by default; each job asks for exactly what it needs
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: false # never cancel a job that may be holding a state lock
 
 env:
-  TF_VERSION: "1.15.8"
-  AWS_REGION: "us-east-1"
+  TF_VERSION: "1.15.9"
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: "true"
 
 jobs:
-  plan:
-    runs-on: ubuntu-latest
+  checks:
+    name: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v6
-
-      - name: Show the OIDC subject this run will present
-        run: echo "sub ~ repo:${{ github.repository }}:ref:${{ github.ref }}"
-
-      - uses: aws-actions/configure-aws-credentials@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          persist-credentials: false
 
-      - run: aws sts get-caller-identity      # proves federation; shows the ROLE
-
-      - uses: hashicorp/setup-terraform@v4
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
 
-      - run: terraform fmt -check -recursive
-      - run: terraform init
-      - run: terraform validate
+      - name: Format
+        run: terraform fmt -check -recursive -diff
 
-      - uses: terraform-linters/setup-tflint@v6
-        with:
-          tflint_version: v0.64.0
-      - run: tflint --init
-        env:
-          GITHUB_TOKEN: ${{ github.token }}    # avoids rate limits fetching the ruleset
-      - run: tflint -f compact --recursive
-
-      - name: Module tests (no credentials needed)
+      - name: Provider lock files are committed
         run: |
-          cd modules/network
-          terraform init -backend=false
-          terraform test
+          missing=0
+          for d in bootstrap envs/*/; do
+            d="${d%/}"
+            if [ ! -f "$d/.terraform.lock.hcl" ]; then
+              echo "::error file=$d/versions.tf::$d/.terraform.lock.hcl is missing. Run 'make lock' and commit the result."
+              missing=1
+            fi
+          done
+          exit "$missing"
 
-      - name: Security scan
-        # PIN TO A SHA — see the March 2026 trivy-action incident in the READ.
-        # Find the current commit for v0.36.0+ on the releases page.
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25   # v0.36.0
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: v0.66.0
+
+      - name: Lint
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # avoids API rate limits when fetching the AWS ruleset
+        run: |
+          tflint --init --config "$PWD/.tflint.hcl"
+          tflint --recursive --config "$PWD/.tflint.hcl" -f compact
+
+      - name: Security scan (fails on HIGH or CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: config
           scan-ref: .
           severity: HIGH,CRITICAL
-          exit-code: '0'         # report only; flip to '1' to gate
+          exit-code: "1"
+
+      - name: Module docs are up to date
+        env:
+          TFDOCS_VERSION: v0.25.1
+          TFDOCS_SHA256: 246f1a3211c9dbbed4c4af82b856dbd40acda78816ac8cdb5203c2869b659c76
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/tfdocs.tgz" "https://github.com/terraform-docs/terraform-docs/releases/download/${TFDOCS_VERSION}/terraform-docs-${TFDOCS_VERSION}-linux-amd64.tar.gz"
+          echo "${TFDOCS_SHA256}  $RUNNER_TEMP/tfdocs.tgz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/tfdocs.tgz" -C "$RUNNER_TEMP" terraform-docs
+          for m in modules/*/; do
+            "$RUNNER_TEMP/terraform-docs" --output-check "$m"
+          done
+
+      - name: Workflow lint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/actionlint.tgz" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/actionlint.tgz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+
+      - name: Validate and test every root and module
+        run: |
+          for d in bootstrap envs/*/ modules/*/; do
+            d="${d%/}"
+            echo "::group::$d"
+            terraform -chdir="$d" init -backend=false -input=false
+            terraform -chdir="$d" validate
+            if [ -d "$d/tests" ]; then
+              terraform -chdir="$d" test # mocked provider: no credentials, no cost
+            fi
+            echo "::endgroup::"
+          done
+
+  app:
+    name: app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Dockerfile's build stage runs `go vet` and `go test`, so a
+      # successful build is also a passing test run. Nothing is pushed.
+      - name: Build and test
+        run: docker build --build-arg VERSION=ci --tag hbsvc:ci app
+
+      - name: Scan the image (fails on fixable HIGH or CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: hbsvc:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  plan:
+    name: plan (${{ matrix.environment }})
+    needs: checks
+    # Cloud credentials are only ever given to this repository's own branches:
+    # never to forks, never to Dependabot. AWS_ENABLED is the kill switch.
+    if: >-
+      vars.AWS_ENABLED == 'true' &&
+      (github.event_name == 'push' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      id-token: write # request the OIDC token
+      contents: read
+      pull-requests: write # post the plan on the pull request
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev, prod]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/terraform-init
+        with:
+          role-arn: ${{ secrets.AWS_PLAN_ROLE_ARN }} # read-only
+          environment: ${{ matrix.environment }}
+          aws-region: ${{ env.AWS_REGION }}
+          terraform-version: ${{ env.TF_VERSION }}
 
       - name: Plan
-        id: plan
-        run: terraform plan -no-color -input=false -out=tfplan
-        continue-on-error: true
+        working-directory: envs/${{ matrix.environment }}
+        run: |
+          terraform plan -input=false -no-color -lock-timeout=3m -out=tfplan
+          terraform show -no-color tfplan > plan.txt
+          # The pull request and the run summary are public. Keep the account ID out of them.
+          sed -i "s/${AWS_ACCOUNT_ID}/<account-id>/g" plan.txt
 
-      - name: Comment plan on PR
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@v8
+      - name: Publish the plan
+        working-directory: envs/${{ matrix.environment }}
         env:
-          PLAN: ${{ steps.plan.outputs.stdout }}
-        with:
-          script: |
-            const body = `#### Terraform Plan \`${{ steps.plan.outcome }}\`
-            <details><summary>Show plan</summary>
+          GH_TOKEN: ${{ github.token }}
+          TF_ENVIRONMENT: ${{ matrix.environment }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          marker="<!-- terraform-plan:${TF_ENVIRONMENT} -->"
+          summary="$(grep -m1 -E '^(Plan:|No changes\.)' plan.txt || true)"
+          {
+            echo "$marker"
+            echo "### Plan for \`${TF_ENVIRONMENT}\`: ${summary:-see details}"
+            echo
+            echo "<details><summary>Show plan</summary>"
+            echo
+            echo '```text'
+            head -c 60000 plan.txt
+            echo
+            echo '```'
+            echo
+            echo "</details>"
+          } > body.md
+          cat body.md >> "$GITHUB_STEP_SUMMARY"
 
-            \`\`\`terraform
-            ${process.env.PLAN}
-            \`\`\`
-            </details>`;
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body,
-            });
-
-      - name: Fail if plan failed
-        if: steps.plan.outcome == 'failure'
-        run: exit 1
-
-  apply:
-    needs: plan
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    runs-on: ubuntu-latest
-    environment: production        # pauses for required reviewers
-    steps:
-      - uses: actions/checkout@v6
-      - uses: aws-actions/configure-aws-credentials@v5
-        with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-      - uses: hashicorp/setup-terraform@v4
-        with:
-          terraform_version: ${{ env.TF_VERSION }}
-      - run: terraform init                   # fresh runner: init again
-      - run: terraform apply -auto-approve -input=false
+          if [ -n "$PR_NUMBER" ]; then
+            # One comment per environment, updated in place on every push.
+            ids="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+                     --jq ".[] | select(.body | startswith(\"${marker}\")) | .id")"
+            id="${ids%%$'\n'*}" # first match, if any
+            if [ -n "$id" ]; then
+              gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" -F body=@body.md > /dev/null
+            else
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F body=@body.md > /dev/null
+            fi
+          fi

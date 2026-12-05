@@ -1,5 +1,43 @@
+# Terraform working files
 .terraform/
+*.tfplan
+tfplan
+plan.txt
+plan.log
+body.md
+crash.log
+crash.*.log
+
+# State never belongs in git: it can contain account details and, in other
+# projects, secrets. It lives in the versioned, encrypted S3 bucket.
 *.tfstate
 *.tfstate.*
+errored.tfstate
+
+# Variable files may hold account-specific values. Two exceptions are committed
+# on purpose: the example, and each environment's deploy manifest.
 *.tfvars
+*.tfvars.json
 !example.tfvars
+!environment.auto.tfvars
+
+# Local overrides and one-time import files
+*_override.tf
+*_override.tf.json
+override.tf
+override.tf.json
+bootstrap/adopt.tf
+
+# Credentials and local environment
+.env
+.env.*
+.envrc
+.aws/
+*.pem
+*.key
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+modules/*/.terraform.lock.hcl
