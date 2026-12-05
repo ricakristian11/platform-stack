@@ -5,25 +5,7 @@ metadata:
     app: hbsvc
   name: hbsvc
 spec:
-  securityContext:                    # add: pod level
-    runAsNonRoot: true
-    runAsUser: 65532
-    runAsGroup: 65532
-    seccompProfile:
-      type: RuntimeDefault
-  containers:
-  - image: hbsvc:1.0
-    imagePullPolicy: IfNotPresent
-    name: hbsvc
-    ports:
-    - containerPort: 8080
-    resources: {}
-    securityContext:                  # add: container level
-      allowPrivilegeEscalation: false
-      readOnlyRootFilesystem: true
-      capabilities:
-        drop: ["ALL"]
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: hbsvc
@@ -33,6 +15,12 @@ spec:
       labels:
         app: hbsvc
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
       - image: hbsvc:1.0
         imagePullPolicy: IfNotPresent
@@ -40,4 +28,8 @@ spec:
         ports:
         - containerPort: 8080
         resources: {}
-status: {}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
